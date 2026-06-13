@@ -1,0 +1,25 @@
+# Secrets — never commit
+.env
+.env.*
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated / fetched reference bundle (Apache-2.0, not part of this repo)
+examples/ga4-official/
+
+# Generated OKF output
+okf-bundle/
+docs/okf/
+_okf_gaps.json
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
