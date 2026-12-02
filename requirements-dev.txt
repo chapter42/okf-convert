@@ -1,0 +1,4 @@
+# Only for running the tests and the linter. The converter needs none of these.
+pytest>=8
+pyyaml>=6
+ruff>=0.6

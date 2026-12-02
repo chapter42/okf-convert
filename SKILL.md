@@ -31,6 +31,55 @@ A legacy v0.1 `timestamp` is migrated into `generated: { by, at }`, provided
 it is a date or a date-time with a UTC offset (§5). One without an offset is
 left in place with a warning: ask the user for the time zone, don't guess.
 
+## Model use: cheap model for the bulk, strong model for the decisions
+
+Most of a conversion needs no model at all, and most of what is left is
+simple. Spend accordingly:
+
+| Work | Who does it |
+| :-- | :-- |
+| Parsing, links, images, index, validation | `scripts/okf_convert.py`. No model. |
+| `type`, `description`, `tags` per document | The smallest model you can delegate to (in Claude Code: a subagent with `model: "haiku"`). |
+| The type vocabulary, the bundle `title` and `description`, the review, anything about trust signals | You, the session's own model. |
+
+**Up to 5 gaps:** enrich them yourself. Starting a subagent costs more than
+it saves.
+
+**More than 5 gaps:**
+
+1. **Decide the type vocabulary first.** Skim the `title` values in
+   `_okf_gaps.json` and the types already in the bundle
+   (`grep -h '^type:' <bundle>/*.md | sort | uniq -c`). Fix a short list, 3–8
+   types. This is the decision that keeps a bundle consistent, so it is yours.
+2. **Fan out.** Split the gap entries into batches of about 20 and start one
+   small-model subagent per batch, all in one message so they run in
+   parallel. Give each one this brief, filled in:
+
+   > Read `<bundle>/_okf_gaps.json`. Handle only these slugs: `<slugs>`.
+   > For each entry, fill only the fields listed in its `missing`, based on
+   > its `title` and `body_excerpt` and nothing else:
+   > - `type`: exactly one of `<type list>`.
+   > - `description`: one factual sentence, no marketing tone.
+   > - `tags`: 2–6 lowercase topical tags. Prefer these existing tags when
+   >   they fit: `<tags already in the bundle>`. Do not repeat
+   >   `existing_tags`.
+   >
+   > Write `{ "<slug>": { ... } }` as JSON to `/tmp/okf_enrich_<n>.json`.
+   > Reply with the file path and one line for every entry you were unsure
+   > about. Do not edit any other file.
+3. **Review, then finalize.** Read the batch files. Fix a `type` that is not
+   on your list, tags that are near-duplicates of each other (`seo` and
+   `search-engine-optimization`), and the entries a subagent flagged. Read the
+   source document yourself only for those. Then pass all files at once:
+   `finalize --bundle <bundle> --enrichment /tmp/okf_enrich_*.json`.
+
+Never delegate these: `verified`, `stale_after`, `status`, the time zone of
+a `timestamp` without an offset, and the bundle `description`. They need the
+user or the whole picture, not an excerpt.
+
+If you cannot start subagents on a smaller model, do the enrichment yourself
+in batches. The result is the same; it only costs more.
+
 ## Trigger: `/okf <url>` — ingest a single URL
 
 The fast path. Ingest one web page as one OKF concept.
@@ -83,7 +132,8 @@ The fast path. Ingest one web page as one OKF concept.
      "orders": {"description": "…"}
    }
    ```
-   For large folders, enrich in batches; you can run `finalize` once at the end.
+   For more than a handful of gaps, follow *Model use* above: batches on a
+   small model, one `finalize` at the end with all batch files.
 3. **Finalize**:
    ```bash
    python3 scripts/okf_convert.py finalize --bundle ./docs/okf \

@@ -28,7 +28,15 @@ Tracks **OKF v0.3**. The spec moved to
 
 ### Added
 - `finalize --title`, `--description`, `--license` for the bundle metadata.
+- `finalize --enrichment` takes several JSON files, so enrichment can be
+  written in batches.
+- `SKILL.md`: a *Model use* section. Per-document enrichment goes to Haiku
+  subagents in batches; the type vocabulary, the bundle description, and the
+  review stay with the session's model.
 - `validate --strict` exits 1 on warnings.
+- A test suite (`tests/`, pytest + PyYAML), a ruff configuration, and a CI
+  workflow that runs both on Python 3.10 and 3.13.
+- `CONTRIBUTING.md`, and a step-by-step guide in the README.
 - Warnings for an unknown `status`, `superseded_by` without
   `status: deprecated`, and malformed `generated.at` / `stale_after`.
 - `references/okf-spec-v0.3.md`, replacing the v0.2 reference.

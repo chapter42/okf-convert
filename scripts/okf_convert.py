@@ -178,17 +178,17 @@ def _shallow_value(key_line: str, cont_lines: list[str]):
             return _COMPLEX
         return _coerce(inline)
     # Empty inline value: inspect continuation lines for a flat scalar block list.
-    nonblank = [l for l in cont_lines if l.strip() and not l.lstrip().startswith("#")]
+    nonblank = [ln for ln in cont_lines if ln.strip() and not ln.lstrip().startswith("#")]
     if not nonblank:
         return ""
-    for l in nonblank:
-        s = l.lstrip()
+    for ln in nonblank:
+        s = ln.lstrip()
         if not s.startswith("- "):
             return _COMPLEX  # indented mapping / nested block -> preserve verbatim
         item = s[2:].strip()
         if not item or item[0] in "{[" or ": " in item:
             return _COMPLEX
-    return [_coerce(l.lstrip()[2:]) for l in nonblank]
+    return [_coerce(ln.lstrip()[2:]) for ln in nonblank]
 
 
 class Frontmatter:
@@ -202,7 +202,7 @@ class Frontmatter:
         self.duplicates = duplicates or []  # keys the source wrote more than once
 
     @classmethod
-    def parse(cls, block: str) -> "Frontmatter":
+    def parse(cls, block: str) -> Frontmatter:
         lines = block.split("\n")
         i, n = 0, len(lines)
         preamble: list[str] = []
@@ -298,7 +298,8 @@ _H1_RE = re.compile(r"^\s{0,3}#\s+(.+?)\s*#*\s*$", re.MULTILINE)
 # Inline #hashtags: word boundary, not a markdown heading (those are line-start "# ").
 _HASHTAG_RE = re.compile(r"(?<!\S)#([A-Za-z][\w/-]+)")
 _IMG_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<path><[^>]+>|[^)\s]+)(?P<title>\s+\"[^\"]*\")?\)")
-_MDLINK_RE = re.compile(r"(?<!!)\[(?P<text>[^\]]+)\]\((?P<path><[^>]+>|[^)\s]+)(?P<title>\s+\"[^\"]*\")?\)")
+_MDLINK_RE = re.compile(
+    r"(?<!!)\[(?P<text>[^\]]+)\]\((?P<path><[^>]+>|[^)\s]+)(?P<title>\s+\"[^\"]*\")?\)")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 
 
@@ -586,8 +587,9 @@ def _rewrite_links(body: str, target_to_slug: dict[str, str]) -> str:
 def cmd_finalize(args) -> int:
     bundle = Path(args.bundle)
     enrichment: dict[str, dict] = {}
-    if args.enrichment:
-        enrichment = json.loads(Path(args.enrichment).read_text(encoding="utf-8"))
+    # Several files are merged, so enrichment can be written in batches.
+    for path in args.enrichment or []:
+        enrichment.update(json.loads(Path(path).read_text(encoding="utf-8")))
 
     concepts = []
     for md in sorted(bundle.glob("*.md")):
@@ -712,7 +714,8 @@ def _validate(bundle: Path, verbose: bool) -> tuple[bool, int]:
                 errors.append(f"{rel}: log.md has no frontmatter (§9)")
             for line in text.splitlines():
                 if line.startswith("## ") and not _DATE_RE.match(line[3:].strip()):
-                    errors.append(f"{rel}: date heading {line[3:].strip()!r} must be YYYY-MM-DD (§9)")
+                    errors.append(
+                        f"{rel}: date heading {line[3:].strip()!r} must be YYYY-MM-DD (§9)")
             continue
         if md.name == "index.md" and md.parent != bundle:
             if has_block:
@@ -725,7 +728,8 @@ def _validate(bundle: Path, verbose: bool) -> tuple[bool, int]:
             errors.append(f"{rel}: frontmatter repeats the key {key!r} (§4)")
         if md.name == "index.md":
             if not str(fm.get("okf_version", "")).strip():
-                warnings.append(f'{rel}: add okf_version: "{OKF_VERSION}" to the root index.md (§8.1)')
+                warnings.append(
+                    f'{rel}: add okf_version: "{OKF_VERSION}" to the root index.md (§8.1)')
             continue
 
         if not str(fm.get("type", "")).strip():
@@ -737,7 +741,8 @@ def _validate(bundle: Path, verbose: bool) -> tuple[bool, int]:
             warnings.append(f"{rel}: status {status!r} is not draft, stable, or deprecated; "
                             "consumers treat the concept as not current (§5.4)")
         if fm.has("superseded_by") and status != "deprecated":
-            warnings.append(f"{rel}: superseded_by has a meaning only with status: deprecated (§5.4)")
+            warnings.append(
+                f"{rel}: superseded_by has a meaning only with status: deprecated (§5.4)")
         stamps = {"stale_after": fm.get("stale_after")}
         at = re.search(r"\bat:\s*[\"']?([^\"',}\s]+(?: \d{2}:[^\"',}\s]+)?)", fm.raw("generated"))
         if at:
@@ -751,7 +756,8 @@ def _validate(bundle: Path, verbose: bool) -> tuple[bool, int]:
                             "to it (Appendix B)")
 
     if not (bundle / "index.md").is_file():
-        warnings.append(f'index.md: add a bundle-root index.md with okf_version: "{OKF_VERSION}" (§8.1)')
+        warnings.append(
+            f'index.md: add a bundle-root index.md with okf_version: "{OKF_VERSION}" (§8.1)')
 
     if verbose:
         for line in errors:
@@ -783,7 +789,8 @@ def main(argv=None) -> int:
 
     f = sub.add_parser("finalize", help="merge enrichment, build index, validate")
     f.add_argument("--bundle", required=True)
-    f.add_argument("--enrichment", help="JSON of {slug: {type, description, tags}}")
+    f.add_argument("--enrichment", nargs="+", metavar="JSON",
+                   help="one or more JSON files of {slug: {type, description, tags}}")
     f.add_argument("--default-type", default="Document",
                    help="type to use when no enrichment is supplied (offline mode)")
     f.add_argument("--keep-gaps", action="store_true", help="keep _okf_gaps.json")
