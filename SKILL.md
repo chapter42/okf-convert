@@ -1,12 +1,12 @@
 ---
 name: okf-convert
-description: Convert Markdown documents and web pages into an Open Knowledge Format (OKF v0.1) bundle — a flat folder of Markdown concept files with YAML frontmatter, per-document image folders, cross-links, and a tag-grouped index.md. Use when the user wants to "convert to OKF", "make an OKF bundle", build a knowledge bundle from docs, or ingest a URL with `/okf <url>`. Deterministic Python does the mechanics; the LLM (you) only fills semantic gaps (type, description, tags).
+description: Convert Markdown documents and web pages into an Open Knowledge Format (OKF v0.2) bundle — a flat folder of Markdown concept files with YAML frontmatter (incl. v0.2 provenance/trust signals), per-document image folders, cross-links, and a tag-grouped index.md. Use when the user wants to "convert to OKF", "make an OKF bundle", build a knowledge bundle from docs, or ingest a URL with `/okf <url>`. Deterministic Python does the mechanics; the LLM (you) only fills semantic gaps (type, description, tags).
 ---
 
 # okf-convert
 
 Turn existing Markdown — local `.md` files or scraped web pages — into a
-conformant **Open Knowledge Format v0.1** bundle.
+conformant **Open Knowledge Format v0.2** bundle.
 
 Design contract:
 - **Output is flat.** Every concept is one `.md` file in a single folder.
@@ -15,13 +15,22 @@ Design contract:
 - **Python does everything deterministic** (`scripts/okf_convert.py`).
 - **You (the LLM) only fill the gaps** the script can't derive: `type`,
   `description`, and semantic `tags`. Never redo what the script already did.
+- **Trust signals are preserved, never fabricated.** The converter emits the
+  provenance it can *know* (`generated`, and a `sources` entry for a scraped
+  URL). It never invents `verified`, an `Attested Computation`, or
+  `stale_after` — those are authored by a human or a verifying process. Any
+  such block already present in a source doc round-trips verbatim through
+  convert → finalize.
 
-Read `references/okf-spec-v0.1.md` if you need the exact spec. Conformance
-rule (matching Google's reference implementation, which is stricter than the
-prose spec): every non-reserved `.md` needs non-empty **`type`, `title`,
-`description`, and `timestamp`**. `title`/`timestamp` are derived
-deterministically; `description` comes from the LLM, or falls back to the
-body's first sentence in offline mode.
+Read `references/okf-spec-v0.2.md` if you need the exact spec. **Conformance
+(OKF v0.2 §11): the only required field is a non-empty `type`.** This matches
+Google's reference validator (`reference_agent/bundle/document.py` →
+`REQUIRED_FRONTMATTER_KEYS = ("type",)`) — v0.1's stricter 4-field rule is
+gone. `title`/`description`/`tags` are still enriched for navigation quality
+but are recommended, not required: `title` is derived deterministically,
+`description` comes from the LLM (or the body's first sentence offline).
+`timestamp` is superseded by `generated: { by, at }` (§13.1) — the converter
+migrates any legacy `timestamp` into `generated.at`.
 
 ## Trigger: `/okf <url>` — ingest a single URL
 
@@ -39,7 +48,10 @@ The fast path. Ingest one web page as one OKF concept.
    python3 scripts/okf_convert.py convert \
      --url "<the url>" --scraped /tmp/okf_scrape.md --out ./docs/okf
    ```
-   `resource:` is set to the URL automatically.
+   `resource:` is set to the URL, `generated: { by, at }` records this
+   conversion (override the actor with `--actor human:<id>` or
+   `--actor <producer>/<version>`), and a `sources` entry records the URL as
+   first-class provenance (OKF v0.2 §5.1).
 4. **Enrich the gap.** Read `./docs/okf/_okf_gaps.json` (one entry). Decide a
    concise `type`, a one-sentence `description`, and a few `tags` from the body
    excerpt. See *Enrichment guidance* below.
@@ -100,25 +112,47 @@ The bundle is still valid OKF — just with blander metadata.
   concepts. Don't duplicate `existing_tags` — they're already kept.
 - Base every field on the actual `body_excerpt`. Don't hallucinate.
 
+### v0.2 trust signals (optional, hand-authored)
+
+The converter fills `type`/`description`/`tags` and records `generated` +
+`sources`. The remaining v0.2 families are **not** things to guess during
+enrichment — add them only when you have a real basis, editing the concept
+directly (the converter round-trips them verbatim on the next `finalize`):
+
+- `verified: [{ by, at }]` — add only for a genuine confirmation. Use
+  `human:<id>` for a human sign-off (→ trust tier `human-reviewed`),
+  `process:<id>` for an automated check. **Never fabricate a verification** —
+  that defeats the entire point of v0.2's trust tiers.
+- `status` (`draft`|`stable`|`deprecated`) and `stale_after` (`YYYY-MM-DD`) —
+  lifecycle facts, set them if you actually know them.
+- `sources` credibility signals (`author`, `usage_count` + `usage_window`,
+  `last_modified`) — objective per-source facts, not opinions.
+- `type: Attested Computation` with `runtime`/`parameters`/`executor`/`attester`
+  — for a value that must be computed a sanctioned way (see the spec ref §10).
+
 ## Validate
 
 ```bash
 python3 scripts/okf_convert.py validate --bundle ./docs/okf
 ```
-Exits non-zero and lists any concept missing a required field (`type`,
-`title`, `description`, `timestamp`).
+Exits non-zero and lists any concept missing the one required field, `type`
+(OKF v0.2 §11). Optional families are never required for conformance.
 
 ## Reference example
 
 `examples/ga4-official/` is Google's own canonical GA4 bundle (verbatim, minus
-its generated `viz.html`). Consult it to see real OKF frontmatter and to
-compare this skill's output against ground truth. See `examples/README.md` for
-what to notice (4-field frontmatter, tag/timestamp formats, type-organised vs
-flat layout).
+its generated `viz.html`). It is a **v0.1-form** bundle (uses `timestamp`, a
+body `# Citations` list) — fully consumable under v0.2's backward-compatibility,
+and a useful ground-truth for real OKF frontmatter and structure. See
+`examples/README.md` for what to notice.
 
 ## Notes
 
-- Pure Python stdlib — no `pip install`. A minimal frontmatter parser is built
-  in, so PyYAML is not required.
+- Pure Python stdlib — no `pip install`. A minimal, structure-preserving
+  frontmatter parser is built in, so PyYAML is not required; nested v0.2 keys
+  the parser doesn't model (`verified`, `sources`, `executor`, …) round-trip
+  verbatim rather than being reserialized.
+- The generated bundle-root `index.md` declares `okf_version: "0.2"` (the one
+  place OKF permits `index.md` frontmatter).
 - Reserved files (`index.md`, `log.md`) are never treated as concepts.
 - Broken cross-links are tolerated by OKF consumers and left verbatim.

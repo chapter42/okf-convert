@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """okf_convert.py — deterministic engine for converting Markdown into an
-Open Knowledge Format (OKF) v0.1 bundle.
+Open Knowledge Format (OKF) v0.2 bundle.
 
 This script does everything that can be done WITHOUT semantic judgement:
-parse frontmatter, derive title/timestamp/resource, extract existing tags,
-relocate images into per-document folders, rewrite inter-document links to
-bundle-relative paths, generate index.md, and validate conformance.
+parse frontmatter, derive title, record provenance (`generated`, and a
+`sources` entry for a scraped URL), extract existing tags, relocate images
+into per-document folders, rewrite inter-document links to bundle-relative
+paths, generate index.md, and validate conformance.
 
 The one thing it deliberately does NOT do is invent a `type`, write a
 `description`, or guess semantic `tags` when the source has none. Those gaps
@@ -13,12 +14,27 @@ are emitted to `_okf_gaps.json` for an LLM (Claude, via the skill) to fill,
 and merged back in during `finalize`. Run `finalize --default-type` to skip
 the LLM step entirely and stay fully offline.
 
+It also never fabricates trust signals it cannot know: `verified`, an
+`Attested Computation`, or `stale_after` are authored by a human or a
+verifying process, not guessed by a converter. When present in a source doc
+they are preserved verbatim through convert/finalize (see `Frontmatter`).
+
+OKF v0.2 notes (see references/okf-spec-v0.2.md):
+  - Conformance (§11) requires only a non-empty `type`. The reference
+    implementation agrees: reference_agent/bundle/document.py declares
+    `REQUIRED_FRONTMATTER_KEYS = ("type",)`.
+  - `timestamp` is superseded by `generated: { by, at }` (§5.2, §13.1); this
+    script migrates a legacy `timestamp` into `generated.at`.
+  - `sources` (frontmatter) supersedes a body `# Citations` list (§13.1).
+
 Sub-commands:
     convert   folder/file of .md  -> flat draft bundle + _okf_gaps.json
     finalize  draft bundle + enrichment json -> final frontmatter + index.md + validate
     validate  conformance check only
 
-Stdlib only. A minimal frontmatter parser is built in, so no PyYAML needed.
+Stdlib only. A minimal, structure-preserving frontmatter parser is built in,
+so no PyYAML needed; nested keys the parser does not model are round-tripped
+verbatim rather than reserialized.
 """
 
 from __future__ import annotations
@@ -33,100 +49,203 @@ from pathlib import Path
 
 # Reserved filenames are not concept documents and never need a `type`.
 RESERVED = {"index.md", "log.md"}
-RECOMMENDED_ORDER = ["type", "title", "description", "resource", "tags", "timestamp"]
-# SPEC.md prose only mandates `type`, but the official reference implementation
-# (okf/src/enrichment_agent/bundle/document.py :: OKFDocument.validate) requires
-# all four of these. We validate against the stricter reference behaviour so our
-# bundles are accepted by Google's own tooling.
-REQUIRED = ["type", "title", "description", "timestamp"]
+# Emission order: recommended v0.2 keys first, then any custom keys (preserved).
+RECOMMENDED_ORDER = [
+    "type", "title", "description", "resource", "tags",
+    "status", "stale_after", "sources", "generated", "verified",
+]
+# OKF v0.2 §11: `type` is the only always-required frontmatter key. This matches
+# the reference implementation (reference_agent/bundle/document.py ::
+# REQUIRED_FRONTMATTER_KEYS = ("type",)). `title`/`description`/`generated` are
+# recommended (SHOULD), not required — we still enrich them for navigation, but
+# a bundle is conformant with `type` alone.
+REQUIRED = ["type"]
+# The actor recorded in `generated.by` when converting (OKF v0.2 §7 convention:
+# `<producer>/<version>`). Override with `convert --actor`.
+DEFAULT_ACTOR = "okf-convert/0.2"
+OKF_VERSION = "0.2"
 
 
 # --------------------------------------------------------------------------- #
-# Frontmatter parsing / emission (minimal YAML, no external dependency)
+# Frontmatter: a structure-preserving model (minimal YAML, no dependency)
 # --------------------------------------------------------------------------- #
+# The tool patches only the keys it manages and re-emits every other key
+# verbatim. That keeps hand-authored nested v0.2 trust blocks (`verified`,
+# `sources`, an Attested Computation's `executor`/`attester`/`parameters`)
+# losslessly intact across convert -> finalize, without reimplementing YAML.
 
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
-
-
-def parse_md(text: str) -> tuple[dict, str]:
-    """Split a Markdown string into (frontmatter dict, body)."""
-    m = _FM_RE.match(text)
-    if not m:
-        return {}, text
-    return _parse_frontmatter(m.group(1)), text[m.end():]
-
-
-def _parse_frontmatter(raw: str) -> dict:
-    """Parse the small subset of YAML used in frontmatter: scalars, inline
-    lists `[a, b]`, and block lists (`- item`). Good enough for OKF; unknown
-    structure is preserved as a raw string so nothing is silently dropped."""
-    fm: dict = {}
-    lines = raw.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if not line.strip() or line.lstrip().startswith("#"):
-            i += 1
-            continue
-        if ":" not in line:
-            i += 1
-            continue
-        key, _, rest = line.partition(":")
-        key = key.strip()
-        rest = rest.strip()
-        if rest == "":
-            # Possibly a block list on the following indented lines.
-            items = []
-            j = i + 1
-            while j < len(lines) and lines[j].lstrip().startswith("- "):
-                items.append(_coerce(lines[j].lstrip()[2:].strip()))
-                j += 1
-            if items:
-                fm[key] = items
-                i = j
-                continue
-            fm[key] = ""
-            i += 1
-            continue
-        if rest.startswith("[") and rest.endswith("]"):
-            inner = rest[1:-1].strip()
-            fm[key] = [_coerce(x.strip()) for x in inner.split(",") if x.strip()]
-        else:
-            fm[key] = _coerce(rest)
-        i += 1
-    return fm
+_COMPLEX = object()  # sentinel: value is nested; preserve its raw text verbatim
+# A flow scalar must be quoted if it could confuse a YAML reader inside `{...}`.
+_FLOW_QUOTE_RE = re.compile(r"[,\{\}\[\]]|:\s|^\s|\s$")
 
 
 def _coerce(value: str):
     """Strip matching quotes from a scalar; leave everything else as text."""
+    value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
         return value[1:-1]
     return value
 
 
-def dump_frontmatter(fm: dict) -> str:
-    """Emit frontmatter with recommended keys first, then any custom keys, so
-    unknown fields are preserved (as the spec requires of consumers)."""
-    keys = [k for k in RECOMMENDED_ORDER if k in fm]
-    keys += [k for k in fm if k not in RECOMMENDED_ORDER]
-    out = ["---"]
-    for k in keys:
-        v = fm[k]
-        if isinstance(v, list):
-            rendered = ", ".join(_emit_scalar(x) for x in v)
-            out.append(f"{k}: [{rendered}]")
-        else:
-            out.append(f"{k}: {_emit_scalar(v)}")
-    out.append("---")
-    return "\n".join(out) + "\n"
-
-
 def _emit_scalar(v) -> str:
+    """Emit a top-level plain scalar, quoting only when YAML would misread it."""
     s = str(v)
-    # Quote when the value could confuse a YAML reader.
     if s == "" or s[0] in "[{>|*&!%@`\"'" or ": " in s or s.strip() != s:
         return '"' + s.replace('"', '\\"') + '"'
     return s
+
+
+def _emit_flow(v) -> str:
+    """Emit a scalar inside a flow mapping/sequence (`{ ... }` / `[ ... ]`),
+    where `,`, braces, brackets and `: ` also terminate a plain scalar."""
+    s = str(v)
+    if s == "" or _FLOW_QUOTE_RE.search(s) or s[0] in "\"'#&*!|>%@`":
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return s
+
+
+def _render_entry(key: str, value) -> str:
+    """Render a managed key/value the tool set itself. Handles the small set of
+    shapes the tool produces: scalars, flat scalar lists (`tags`), an inline
+    mapping (`generated`), and a block list of inline mappings (`sources`)."""
+    if isinstance(value, dict):
+        inner = ", ".join(f"{k}: {_emit_flow(x)}" for k, x in value.items())
+        return f"{key}: {{ {inner} }}"
+    if isinstance(value, list):
+        if value and all(isinstance(x, dict) for x in value):
+            lines = [f"{key}:"]
+            for item in value:
+                inner = ", ".join(f"{k}: {_emit_flow(x)}" for k, x in item.items())
+                lines.append(f"  - {{ {inner} }}")
+            return "\n".join(lines)
+        rendered = ", ".join(_emit_scalar(x) for x in value)
+        return f"{key}: [{rendered}]"
+    return f"{key}: {_emit_scalar(value)}"
+
+
+def _is_top_key(line: str) -> bool:
+    """True when `line` begins a new top-level frontmatter key (not indented,
+    not a block-sequence item, not a comment, and containing a `key:`)."""
+    if not line or line[0] in (" ", "\t"):
+        return False
+    stripped = line.strip()
+    if stripped.startswith(("#", "- ")) or stripped == "-":
+        return False
+    return bool(re.match(r"^[^:\s][^:]*:", line))
+
+
+def _shallow_value(key_line: str, cont_lines: list[str]):
+    """Best-effort structured read of one entry. Returns a scalar or a flat
+    list of scalars when confident; `_COMPLEX` for anything nested (which the
+    caller then preserves verbatim); `""` for an empty value."""
+    inline = key_line.split(":", 1)[1].strip()
+    if inline:
+        if inline.startswith("[") and inline.endswith("]"):
+            inner = inline[1:-1]
+            if "{" in inner:
+                return _COMPLEX
+            return [_coerce(x) for x in inner.split(",") if x.strip()]
+        if inline[0] in "{":
+            return _COMPLEX
+        return _coerce(inline)
+    # Empty inline value: inspect continuation lines for a flat scalar block list.
+    nonblank = [l for l in cont_lines if l.strip() and not l.lstrip().startswith("#")]
+    if not nonblank:
+        return ""
+    for l in nonblank:
+        s = l.lstrip()
+        if not s.startswith("- "):
+            return _COMPLEX  # indented mapping / nested block -> preserve verbatim
+        item = s[2:].strip()
+        if not item or item[0] in "{[" or ": " in item:
+            return _COMPLEX
+    return [_coerce(l.lstrip()[2:]) for l in nonblank]
+
+
+class Frontmatter:
+    """Ordered, structure-preserving frontmatter. Reads are shallow; unmanaged
+    keys keep their exact source text and are re-emitted unchanged."""
+
+    def __init__(self, entries: list[dict], preamble: list[str] | None = None):
+        self.entries = entries
+        self.preamble = preamble or []
+
+    @classmethod
+    def parse(cls, block: str) -> "Frontmatter":
+        lines = block.split("\n")
+        i, n = 0, len(lines)
+        preamble: list[str] = []
+        while i < n and not _is_top_key(lines[i]):
+            preamble.append(lines[i])
+            i += 1
+        entries: list[dict] = []
+        while i < n:
+            key_line = lines[i]
+            raw = [key_line]
+            i += 1
+            while i < n and not _is_top_key(lines[i]):
+                raw.append(lines[i])
+                i += 1
+            key = key_line.split(":", 1)[0].strip()
+            entries.append({
+                "key": key,
+                "raw": "\n".join(raw),
+                "value": _shallow_value(key_line, raw[1:]),
+                "managed": False,
+            })
+        return cls(entries, preamble)
+
+    def _entry(self, key: str) -> dict | None:
+        for e in self.entries:
+            if e["key"] == key:
+                return e
+        return None
+
+    def has(self, key: str) -> bool:
+        return self._entry(key) is not None
+
+    def get(self, key: str, default=None):
+        e = self._entry(key)
+        if e is None or e["value"] is _COMPLEX:
+            return default
+        return e["value"]
+
+    def set(self, key: str, value) -> None:
+        e = self._entry(key)
+        if e is not None:
+            e["value"], e["managed"], e["raw"] = value, True, None
+        else:
+            self.entries.append({"key": key, "value": value, "managed": True, "raw": None})
+
+    def pop(self, key: str) -> None:
+        self.entries = [e for e in self.entries if e["key"] != key]
+
+    def _ordered_keys(self) -> list[str]:
+        present = [e["key"] for e in self.entries]
+        first = [k for k in RECOMMENDED_ORDER if k in present]
+        rest = [k for k in present if k not in RECOMMENDED_ORDER]
+        return first + rest
+
+    def render(self) -> str:
+        out = ["---"]
+        out.extend(self.preamble)
+        for key in self._ordered_keys():
+            e = self._entry(key)
+            if e.get("managed"):
+                out.append(_render_entry(key, e["value"]))
+            else:
+                out.append(e["raw"])
+        out.append("---")
+        return "\n".join(out) + "\n"
+
+
+def parse_md(text: str) -> tuple[Frontmatter, str]:
+    """Split a Markdown string into (Frontmatter, body)."""
+    m = _FM_RE.match(text)
+    if not m:
+        return Frontmatter([]), text
+    return Frontmatter.parse(m.group(1)), text[m.end():]
 
 
 # --------------------------------------------------------------------------- #
@@ -141,26 +260,40 @@ _MDLINK_RE = re.compile(r"(?<!!)\[(?P<text>[^\]]+)\]\((?P<path><[^>]+>|[^)\s]+)(
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 
 
-def derive_title(fm: dict, body: str, stem: str) -> str:
+def derive_title(fm: Frontmatter, body: str, stem: str) -> str:
     if fm.get("title"):
-        return str(fm["title"])
+        return str(fm.get("title"))
     m = _H1_RE.search(body)
     if m:
         return m.group(1).strip()
     return stem.replace("-", " ").replace("_", " ").strip().title()
 
 
-def derive_timestamp(fm: dict, src: Path | None) -> str:
-    if fm.get("timestamp"):
-        return str(fm["timestamp"])
-    if src and src.exists():
-        mtime = _dt.datetime.fromtimestamp(src.stat().st_mtime, tz=_dt.timezone.utc)
-        return mtime.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+def _now_iso() -> str:
     now = _dt.datetime.now(tz=_dt.timezone.utc)
     return now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def extract_tags(fm: dict, body: str) -> list[str]:
+def derive_generated(fm: Frontmatter, src: Path | None, actor: str) -> dict | None:
+    """Build the `generated: { by, at }` provenance mapping (OKF v0.2 §5.2).
+
+    Returns None when the source already carries a `generated` block (leave it
+    untouched). Otherwise `at` is taken from a legacy `timestamp` (migration,
+    §13.1), else the source file's mtime, else now."""
+    if fm.has("generated"):
+        return None
+    at = fm.get("timestamp")
+    if at:
+        at = str(at)
+    elif src and src.exists():
+        mtime = _dt.datetime.fromtimestamp(src.stat().st_mtime, tz=_dt.timezone.utc)
+        at = mtime.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    else:
+        at = _now_iso()
+    return {"by": actor, "at": at}
+
+
+def extract_tags(fm: Frontmatter, body: str) -> list[str]:
     """Existing tags only: frontmatter `tags` + inline #hashtags. Semantic
     tag *suggestion* is the LLM's job, not this function's."""
     tags: list[str] = []
@@ -182,7 +315,7 @@ def extract_tags(fm: dict, body: str) -> list[str]:
 
 def first_sentence(body: str) -> str:
     """First prose sentence of the body, used as a deterministic `description`
-    fallback so offline bundles still satisfy the reference validator."""
+    fallback so offline bundles still carry a description."""
     text = re.sub(r"^#.*$", "", body, flags=re.MULTILINE)  # drop headings
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)        # drop images
     text = re.sub(r"\s+", " ", text).strip()
@@ -226,6 +359,7 @@ def _clean_path(p: str) -> str:
 def cmd_convert(args) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    actor = args.actor or DEFAULT_ACTOR
 
     sources: list[Path] = []
     if args.input:
@@ -278,30 +412,34 @@ def cmd_convert(args) -> int:
         fm, body = parse_md(text)
 
         title = derive_title(fm, body, src.stem)
-        timestamp = derive_timestamp(fm, src)
+        generated = derive_generated(fm, src, actor)
         resource = fm.get("resource") or (args.url if args.url else None)
         tags = extract_tags(fm, body)
 
         body = _relocate_images(body, src, out, slug)
         body = _rewrite_links(body, target_to_slug)
 
-        new_fm = dict(fm)  # preserve unknown/custom keys
-        new_fm["title"] = title
-        new_fm["timestamp"] = timestamp
+        fm.set("title", title)
+        if generated is not None:
+            fm.set("generated", generated)
+            fm.pop("timestamp")  # superseded by generated.at (OKF v0.2 §13.1)
         if resource:
-            new_fm["resource"] = resource
+            fm.set("resource", resource)
+        # For a scraped URL, record first-class provenance (OKF v0.2 §5.1).
+        if args.url and not fm.has("sources"):
+            fm.set("sources", [{"id": slug, "resource": args.url, "title": title}])
         if tags:
-            new_fm["tags"] = tags
+            fm.set("tags", tags)
 
         missing = []
-        if not str(new_fm.get("type", "")).strip():
+        if not str(fm.get("type", "")).strip():
             missing.append("type")
-        if not str(new_fm.get("description", "")).strip():
+        if not str(fm.get("description", "")).strip():
             missing.append("description")
         if not tags:
             missing.append("tags")
 
-        (out / f"{slug}.md").write_text(dump_frontmatter(new_fm) + body, encoding="utf-8")
+        (out / f"{slug}.md").write_text(fm.render() + body, encoding="utf-8")
 
         if missing:
             excerpt = re.sub(r"\s+", " ", body).strip()[:1200]
@@ -398,26 +536,26 @@ def cmd_finalize(args) -> int:
         slug = md.stem
         enr = enrichment.get(slug, {})
 
-        # Only fill EMPTY fields — never overwrite what the source already had.
+        # Only fill EMPTY fields — never overwrite what the source already had,
+        # and never touch unmanaged keys (e.g. hand-authored `verified`).
         if not str(fm.get("type", "")).strip():
-            fm["type"] = enr.get("type") or args.default_type
+            fm.set("type", enr.get("type") or args.default_type)
         if not str(fm.get("description", "")).strip():
-            # Prefer the LLM's description; otherwise derive a deterministic one
-            # so the doc still meets the reference validator's 4-field rule.
-            fm["description"] = (
+            # Prefer the LLM's description; otherwise derive a deterministic one.
+            fm.set("description", (
                 enr.get("description")
                 or first_sentence(body)
                 or str(fm.get("title", slug))
-            )
+            ))
         existing_tags = fm.get("tags") if isinstance(fm.get("tags"), list) else []
         merged_tags = list(dict.fromkeys(
             [str(t).lower() for t in existing_tags] +
             [str(t).lower() for t in enr.get("tags", [])]
         ))
         if merged_tags:
-            fm["tags"] = merged_tags
+            fm.set("tags", merged_tags)
 
-        md.write_text(dump_frontmatter(fm) + body, encoding="utf-8")
+        md.write_text(fm.render() + body, encoding="utf-8")
         concepts.append({
             "slug": slug,
             "title": fm.get("title", slug),
@@ -442,14 +580,17 @@ def cmd_finalize(args) -> int:
 
 def _write_index(bundle: Path, concepts: list[dict]) -> None:
     """Generate index.md grouped by tag — the primary navigation axis for a
-    flat bundle. Concepts with no tags fall under 'Untagged'."""
+    flat bundle. Concepts with no tags fall under 'Untagged'. The bundle-root
+    index.md is the one place OKF permits frontmatter, used to declare
+    `okf_version` (OKF v0.2 §8, §12)."""
     by_tag: dict[str, list[dict]] = {}
     for c in concepts:
         tags = c["tags"] or ["untagged"]
         for t in tags:
             by_tag.setdefault(str(t), []).append(c)
 
-    lines = ["# Knowledge Bundle", "",
+    lines = ["---", f'okf_version: "{OKF_VERSION}"', "---", "",
+             "# Knowledge Bundle", "",
              f"{len(concepts)} concept(s), grouped by tag.", ""]
     for tag in sorted(by_tag):
         lines.append(f"## {tag}")
@@ -483,11 +624,11 @@ def _validate(bundle: Path, verbose: bool) -> bool:
         total = len([m for m in bundle.glob("*.md") if m.name not in RESERVED])
         if failures:
             print(f"NOT conformant: {len(failures)}/{total} document(s) missing required field(s)")
-            print(f"(reference rule: {', '.join(REQUIRED)} must all be non-empty)")
+            print(f"(OKF v0.2 §11: {', '.join(REQUIRED)} must be non-empty)")
             for name, missing in failures:
                 print(f"  - {name}: missing {', '.join(missing)}")
         else:
-            print(f"conformant: all {total} document(s) have {', '.join(REQUIRED)}")
+            print(f"conformant: all {total} document(s) have {', '.join(REQUIRED)} (OKF v0.2 §11)")
     return not failures
 
 
@@ -496,7 +637,7 @@ def _validate(bundle: Path, verbose: bool) -> bool:
 # --------------------------------------------------------------------------- #
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description="Convert Markdown into an OKF v0.1 bundle.")
+    p = argparse.ArgumentParser(description="Convert Markdown into an OKF v0.2 bundle.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("convert", help="Markdown -> draft bundle + gaps.json")
@@ -504,6 +645,8 @@ def main(argv=None) -> int:
     c.add_argument("--url", help="source URL (provenance for a scraped doc)")
     c.add_argument("--scraped", help="path to the scraped markdown for --url")
     c.add_argument("--out", required=True, help="output bundle directory")
+    c.add_argument("--actor", help=f"actor for generated.by (default {DEFAULT_ACTOR}); "
+                                    "use human:<id> or <producer>/<version>")
     c.set_defaults(func=cmd_convert)
 
     f = sub.add_parser("finalize", help="merge enrichment, build index, validate")
