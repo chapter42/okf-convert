@@ -1,40 +1,35 @@
 # Reference example: official `ga4` OKF bundle
 
-`ga4-official/` is the **canonical GA4 bundle** copied verbatim from Google's
-repo (`okf/bundles/ga4`), minus the generated `viz.html` consumer artifact.
-Use it as the ground-truth for what real OKF frontmatter and structure look
-like — and to compare this skill's output against.
+`ga4-official/` is the **canonical GA4 bundle** from the upstream OKF
+repository (`bundles/ga4`), minus the generated `viz.html` consumer artifact.
+It is not checked in here; fetch it with `./fetch-reference-bundle.sh`. Use it
+as the ground-truth for what real OKF frontmatter and structure look like —
+and to compare this skill's output against.
 
-Source: https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf/bundles/ga4
+Source: https://github.com/open-knowledge-format/open-knowledge-format/tree/main/bundles/ga4
 
-This is a **v0.1-form** bundle: concepts use `timestamp` (superseded by
-`generated` in v0.2) and cite via a body `# Citations` list (superseded by the
-`sources` frontmatter). It is fully consumable under v0.2's backward
-compatibility, and remains an accurate ground-truth for real OKF frontmatter
-and structure.
+This is an **OKF v0.3** bundle. Its root `index.md` declares
+`okf_version: "0.3"` with a `title` and a `description`.
 
 ## What to notice
 
-- **Conformance needs only `type`** (OKF v0.2 §11). These concepts also carry
-  `title`, `description`, and `timestamp`, which is good practice — but under
-  v0.2 those are recommended, not required. All concepts here pass this skill's
-  `validate` (which checks `type`), and would still pass with only a `type`.
-- **Tags** are emitted as a YAML block list (`- tag`), `timestamp` as a quoted
-  ISO 8601 string with offset (`'2026-05-28T22:53:05+00:00'`). Both are valid;
-  this skill emits inline `[a, b]` tags and records provenance as
-  `generated: { by, at }` — also valid OKF.
+- **A concept needs only `type`** (OKF v0.3 §3.2, §4.1). These concepts also
+  carry `title`, `description`, and `tags`, which is good practice.
 - **Layout is type-organised** (`tables/`, `datasets/`, `references/metrics/…`)
-  with an `index.md` per directory. This skill instead produces a **flat**
-  bundle by design (your choice). Both conform — OKF places no requirement on
-  directory layout.
+  with an `index.md` per directory, and only the root one has frontmatter.
+  This skill instead produces a **flat** bundle by design, with tags as the
+  navigation axis. Both conform — OKF places no requirement on directory
+  layout.
+- **Links are file-relative** (`../tables/events_.md`). This skill writes
+  `/slug.md`, which resolves from the bundle root. v0.3 accepts both forms and
+  recommends neither (§6).
 - `references/metrics/*.md` show how small, single-purpose concepts (one metric
   each) are modelled and cross-linked.
 
 ## Validate it yourself
 
 ```bash
-# flat top-level check (this skill's normal mode):
 python3 ../scripts/okf_convert.py validate --bundle ga4-official
-# note: ga4-official is nested, so the recursive check in the skill's tests
-# is what fully covers it.
 ```
+
+`validate` walks the whole tree, so the nested layout is covered.

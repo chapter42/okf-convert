@@ -1,12 +1,12 @@
 ---
 name: okf-convert
-description: Convert Markdown documents and web pages into an Open Knowledge Format (OKF v0.2) bundle — a flat folder of Markdown concept files with YAML frontmatter (incl. v0.2 provenance/trust signals), per-document image folders, cross-links, and a tag-grouped index.md. Use when the user wants to "convert to OKF", "make an OKF bundle", build a knowledge bundle from docs, or ingest a URL with `/okf <url>`. Deterministic Python does the mechanics; the LLM (you) only fills semantic gaps (type, description, tags).
+description: Convert Markdown documents and web pages into an Open Knowledge Format (OKF v0.3) bundle — a flat folder of Markdown concept files with YAML frontmatter (incl. provenance/trust signals), per-document image folders, cross-links, and a tag-grouped index.md. Use when the user wants to "convert to OKF", "make an OKF bundle", build a knowledge bundle from docs, or ingest a URL with `/okf <url>`. Deterministic Python does the mechanics; the LLM (you) only fills semantic gaps (type, description, tags).
 ---
 
 # okf-convert
 
 Turn existing Markdown — local `.md` files or scraped web pages — into a
-conformant **Open Knowledge Format v0.2** bundle.
+conformant **Open Knowledge Format v0.3** bundle.
 
 Design contract:
 - **Output is flat.** Every concept is one `.md` file in a single folder.
@@ -22,15 +22,14 @@ Design contract:
   such block already present in a source doc round-trips verbatim through
   convert → finalize.
 
-Read `references/okf-spec-v0.2.md` if you need the exact spec. **Conformance
-(OKF v0.2 §11): the only required field is a non-empty `type`.** This matches
-Google's reference validator (`reference_agent/bundle/document.py` →
-`REQUIRED_FRONTMATTER_KEYS = ("type",)`) — v0.1's stricter 4-field rule is
-gone. `title`/`description`/`tags` are still enriched for navigation quality
-but are recommended, not required: `title` is derived deterministically,
+Read `references/okf-spec-v0.3.md` if you need the exact spec. **The only
+required field is a non-empty `type`** (OKF v0.3 §4.1): it is what makes a
+`.md` file a concept (§3.2). `title`/`description`/`tags` are still enriched
+for navigation quality but are optional: `title` is derived deterministically,
 `description` comes from the LLM (or the body's first sentence offline).
-`timestamp` is superseded by `generated: { by, at }` (§13.1) — the converter
-migrates any legacy `timestamp` into `generated.at`.
+A legacy v0.1 `timestamp` is migrated into `generated: { by, at }`, provided
+it is a date or a date-time with a UTC offset (§5). One without an offset is
+left in place with a warning: ask the user for the time zone, don't guess.
 
 ## Trigger: `/okf <url>` — ingest a single URL
 
@@ -51,7 +50,7 @@ The fast path. Ingest one web page as one OKF concept.
    `resource:` is set to the URL, `generated: { by, at }` records this
    conversion (override the actor with `--actor human:<id>` or
    `--actor <producer>/<version>`), and a `sources` entry records the URL as
-   first-class provenance (OKF v0.2 §5.1).
+   first-class provenance (OKF v0.3 §5.1).
 4. **Enrich the gap.** Read `./docs/okf/_okf_gaps.json` (one entry). Decide a
    concise `type`, a one-sentence `description`, and a few `tags` from the body
    excerpt. See *Enrichment guidance* below.
@@ -60,6 +59,8 @@ The fast path. Ingest one web page as one OKF concept.
    python3 scripts/okf_convert.py finalize \
      --bundle ./docs/okf --enrichment /tmp/okf_enrich.json
    ```
+   When the bundle is new, also pass the bundle metadata (see *Bundle
+   metadata* below).
 6. Report the new concept's path and tags. Repeated `/okf` calls append to the
    same bundle without clobbering existing concepts.
 
@@ -92,6 +93,28 @@ The fast path. Ingest one web page as one OKF concept.
    values), regenerates `index.md` grouped by tag, validates, and removes
    `_okf_gaps.json`.
 
+## Bundle metadata
+
+The bundle-root `index.md` carries the bundle metadata (OKF v0.3 §8.1).
+`finalize` always writes `okf_version: "0.3"`. The rest is yours to supply the
+first time you finalize a bundle:
+
+```bash
+python3 scripts/okf_convert.py finalize --bundle ./docs/okf \
+  --enrichment /tmp/okf_enrich.json \
+  --title "Acme retail analytics" \
+  --description "Tables and metrics for Acme retail. Use it for sales questions." \
+  --license CC-BY-4.0
+```
+
+- `--title` — a display name for the bundle.
+- `--description` — one sentence on the bundle's scope *and when to use it*.
+  An agent with many bundles reads this to pick one.
+- `--license` — an SPDX expression. Pass it only when the user states one.
+
+Frontmatter that is already in the root `index.md` is kept on every later
+`finalize`; a flag only replaces the key it names.
+
 ## Offline mode (no LLM)
 
 Skip enrichment entirely and give every untyped doc a default type:
@@ -112,19 +135,23 @@ The bundle is still valid OKF — just with blander metadata.
   concepts. Don't duplicate `existing_tags` — they're already kept.
 - Base every field on the actual `body_excerpt`. Don't hallucinate.
 
-### v0.2 trust signals (optional, hand-authored)
+### Trust signals (optional, hand-authored)
 
 The converter fills `type`/`description`/`tags` and records `generated` +
-`sources`. The remaining v0.2 families are **not** things to guess during
+`sources`. The remaining families are **not** things to guess during
 enrichment — add them only when you have a real basis, editing the concept
 directly (the converter round-trips them verbatim on the next `finalize`):
 
 - `verified: [{ by, at }]` — add only for a genuine confirmation. Use
   `human:<id>` for a human sign-off (→ trust tier `human-reviewed`),
   `process:<id>` for an automated check. **Never fabricate a verification** —
-  that defeats the entire point of v0.2's trust tiers.
-- `status` (`draft`|`stable`|`deprecated`) and `stale_after` (`YYYY-MM-DD`) —
-  lifecycle facts, set them if you actually know them.
+  that defeats the entire point of the trust tiers. A verification counts only
+  while its `at` is equal to or later than `generated.at` (§5.3).
+- `status` (`draft`|`stable`|`deprecated`) and `stale_after` (a date, or a
+  date-time with an offset) — lifecycle facts, set them if you actually know
+  them. For a retired concept with a replacement, add
+  `superseded_by: /<slug>.md` next to `status: deprecated` (§5.4).
+- Your own keys are fine at any level. Name them `x-<producer>-<name>` (§4.1).
 - `sources` credibility signals (`author`, `usage_count` + `usage_window`,
   `last_modified`) — objective per-source facts, not opinions.
 - `type: Attested Computation` with `runtime`/`parameters`/`executor`/`attester`
@@ -135,24 +162,37 @@ directly (the converter round-trips them verbatim on the next `finalize`):
 ```bash
 python3 scripts/okf_convert.py validate --bundle ./docs/okf
 ```
-Exits non-zero and lists any concept missing the one required field, `type`
-(OKF v0.2 §11). Optional families are never required for conformance.
+Checks the whole tree against OKF v0.3 §11. **Errors** (exit 1) are
+conformance failures: a frontmatter block that does not close or repeats a
+key, frontmatter in a `log.md` or in an `index.md` below the bundle root, a
+`log.md` date heading that is not `YYYY-MM-DD`. **Warnings** are shapes that
+consumers ignore or read differently: a `.md` file without a `type` (not a
+concept, §3.2), a timestamp that is not RFC 3339, an unknown `status`. Add
+`--strict` to exit 1 on warnings too.
+
+The built-in reader is shallow and does not prove that a block is valid YAML.
+For a full check, run the upstream validator (needs PyYAML):
+`skills/okf-generate/scripts/validate.py` in
+[open-knowledge-format/open-knowledge-format](https://github.com/open-knowledge-format/open-knowledge-format).
 
 ## Reference example
 
-`examples/ga4-official/` is Google's own canonical GA4 bundle (verbatim, minus
-its generated `viz.html`). It is a **v0.1-form** bundle (uses `timestamp`, a
-body `# Citations` list) — fully consumable under v0.2's backward-compatibility,
-and a useful ground-truth for real OKF frontmatter and structure. See
+`examples/fetch-reference-bundle.sh` downloads the canonical GA4 bundle from
+the upstream OKF repository into `examples/ga4-official/`. It is a **v0.3**
+bundle and a useful ground-truth for real OKF frontmatter and structure. See
 `examples/README.md` for what to notice.
 
 ## Notes
 
 - Pure Python stdlib — no `pip install`. A minimal, structure-preserving
-  frontmatter parser is built in, so PyYAML is not required; nested v0.2 keys
+  frontmatter parser is built in, so PyYAML is not required; nested keys
   the parser doesn't model (`verified`, `sources`, `executor`, …) round-trip
   verbatim rather than being reserialized.
-- The generated bundle-root `index.md` declares `okf_version: "0.2"` (the one
+- The generated bundle-root `index.md` declares `okf_version: "0.3"` (the one
   place OKF permits `index.md` frontmatter).
+- Values the converter does not change are not re-serialized (§4), so a second
+  `finalize` on an unchanged bundle rewrites nothing.
 - Reserved files (`index.md`, `log.md`) are never treated as concepts.
+- Cross-links are written as `/slug.md`, which resolves from the bundle root.
+  `[[wikilinks]]` are not links in OKF, so they are converted.
 - Broken cross-links are tolerated by OKF consumers and left verbatim.

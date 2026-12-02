@@ -1,7 +1,7 @@
 # okf-convert
 
 Convert existing Markdown — local `.md` files or scraped web pages — into a
-conformant [**Open Knowledge Format (OKF) v0.1**](https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf)
+conformant [**Open Knowledge Format (OKF) v0.3**](https://github.com/open-knowledge-format/open-knowledge-format)
 bundle: a folder of Markdown concept files with YAML frontmatter, per-document
 image folders, bundle-relative cross-links, and a tag-grouped `index.md`.
 
@@ -22,10 +22,11 @@ CLI you can run anywhere.
 ## Why
 
 OKF is a vendor-neutral way to represent knowledge as plain Markdown + YAML so
-that AI agents and humans can both read it. Google's own tooling includes a
-*producer* that walks a BigQuery dataset — but nothing that turns the Markdown
-you already have (docs, exports, web pages, an Obsidian vault) into a bundle.
-That's the gap this fills.
+that AI agents and humans can both read it. The upstream tooling includes a
+*producer* that walks a BigQuery dataset and a skill that writes new bundles —
+but nothing deterministic that turns the Markdown you already have (docs,
+exports, web pages, an Obsidian vault) into a bundle. That's the gap this
+fills.
 
 ## What it produces
 
@@ -36,7 +37,7 @@ docs/okf/
 ├── grounding.md          # a concept, with full frontmatter
 ├── grounding/            # that concept's images (same name, minus .md)
 │   └── diagram.png
-└── index.md              # auto-generated, grouped by tag
+└── index.md              # auto-generated, grouped by tag; holds the bundle metadata
 ```
 
 Each concept gets conformant frontmatter:
@@ -48,18 +49,30 @@ title: "How AI Search Grounding Actually Works"
 description: A side-by-side analysis of how three AI platforms cite web sources.
 resource: https://example.com/blog/grounding/
 tags: [grounding, ai-search, citations]
-timestamp: 2026-06-13T14:51:03Z
+sources:
+  - { id: grounding, resource: https://example.com/blog/grounding/, title: "How AI Search Grounding Actually Works" }
+generated: { by: okf-convert/0.3, at: "2026-06-13T14:51:03Z" }
 ---
 ```
 
-> **Conformance note.** OKF's prose spec only *requires* `type`. But the
-> reference implementation's validator
-> (`OKFDocument.validate()`) rejects any document missing `type`, `title`,
-> `description`, **or** `timestamp` — and Google's own sample bundles carry all
-> four. This tool validates against that stricter 4-field rule, deriving
-> `title`/`timestamp` deterministically and falling back to the body's first
-> sentence for `description` in offline mode. See
-> [`references/okf-spec-v0.1.md`](references/okf-spec-v0.1.md).
+And the bundle-root `index.md` carries the bundle metadata:
+
+```yaml
+---
+okf_version: "0.3"
+title: AI search notes
+description: Articles on how AI search engines ground and cite. Use it for GEO questions.
+---
+```
+
+> **Conformance note.** In OKF v0.3 the only required field is a non-empty
+> `type`: it is what makes a `.md` file a concept. `title`, `description`, and
+> `tags` are optional, but this tool still fills them for navigation —
+> `title` deterministically, `description` from the LLM or the body's first
+> sentence. The converter records the provenance it can know (`generated`, and
+> a `sources` entry for a scraped URL) and never invents `verified`,
+> `stale_after`, or `status`. See
+> [`references/okf-spec-v0.3.md`](references/okf-spec-v0.3.md).
 
 ## Install
 
@@ -99,6 +112,10 @@ python3 scripts/okf_convert.py finalize --bundle ./docs/okf --enrichment enrich.
 #    ...or skip the LLM entirely (offline):
 python3 scripts/okf_convert.py finalize --bundle ./docs/okf --default-type "Document"
 
+#    On the first finalize, name the bundle (kept on every later run):
+python3 scripts/okf_convert.py finalize --bundle ./docs/okf \
+  --title "My docs" --description "What is in here and when to use it." --license MIT
+
 # 3. Check conformance any time
 python3 scripts/okf_convert.py validate --bundle ./docs/okf
 ```
@@ -110,15 +127,25 @@ python3 scripts/okf_convert.py convert \
   --url "https://example.com/article" --scraped /tmp/page.md --out ./docs/okf
 ```
 
-`resource:` is set to the URL automatically, and the concept is slugged from
-the URL path.
+`resource:` is set to the URL automatically, the URL is recorded as a
+`sources` entry, and the concept is slugged from the URL path.
+
+`validate` reports conformance errors (exit 1) and warnings, and takes
+`--strict` to fail on warnings too. Its frontmatter reader is shallow; for a
+full YAML-level check, run the
+[upstream validator](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/skills/okf-generate/scripts/validate.py)
+on the bundle.
 
 ## What the engine handles deterministically
 
-- Frontmatter parsing (built-in minimal YAML — no PyYAML needed) and re-emission
-  with unknown/custom keys preserved.
-- `title` from frontmatter → H1 → filename; `timestamp` from frontmatter →
-  file mtime → now (ISO 8601 UTC); `resource` from frontmatter or the source URL.
+- Frontmatter parsing (built-in, structure-preserving — no PyYAML needed).
+  Unknown keys and nested blocks (`verified`, `sources`, `executor`, …) pass
+  through verbatim, and values that did not change are not re-serialized.
+- `title` from frontmatter → H1 → filename; `generated: { by, at }` with `at`
+  from a legacy `timestamp` → file mtime → now (RFC 3339, UTC); `resource`
+  from frontmatter or the source URL.
+- Values that YAML would misread (numbers, booleans, timestamps, `: `) are
+  quoted.
 - Tag extraction from frontmatter `tags` and inline `#hashtags`.
 - Images relocated into a per-document folder (`foo.md` → `foo/`) with links
   rewritten; remote (`http(s)`) images left untouched.
@@ -126,12 +153,14 @@ the URL path.
   `/slug.md`; broken links tolerated (as OKF requires).
 - Incremental ingestion: repeated runs append without clobbering existing
   concepts (colliding slugs get a numeric suffix).
-- `index.md` grouped by tag — the primary navigation axis for a flat bundle.
+- `index.md` grouped by tag — the primary navigation axis for a flat bundle —
+  with the bundle metadata (`okf_version`, `title`, `description`, `license`)
+  in its frontmatter. Existing frontmatter there is kept.
 
 ## Examples
 
-See [`examples/`](examples/). Google's canonical GA4 bundle is the best
-ground-truth reference; fetch it with:
+See [`examples/`](examples/). The canonical GA4 bundle from the upstream OKF
+repository is the best ground-truth reference; fetch it with:
 
 ```bash
 ./examples/fetch-reference-bundle.sh
@@ -141,6 +170,8 @@ ground-truth reference; fetch it with:
 
 [MIT](LICENSE) © 2026 Roy Huiskes.
 
-OKF and the referenced sample bundles are by Google
-([GoogleCloudPlatform/knowledge-catalog](https://github.com/GoogleCloudPlatform/knowledge-catalog),
-Apache-2.0) and are not redistributed here.
+OKF and the referenced sample bundles come from
+[open-knowledge-format/open-knowledge-format](https://github.com/open-knowledge-format/open-knowledge-format)
+(Apache-2.0, originally published by Google in
+[GoogleCloudPlatform/knowledge-catalog](https://github.com/GoogleCloudPlatform/knowledge-catalog))
+and are not redistributed here.
